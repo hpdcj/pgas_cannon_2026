@@ -38,7 +38,13 @@ public class MatrixWriterActor extends AbstractBehavior<MatrixWriterActor.Comman
     }
 
     private Behavior<Command> onSaveMatrixToFile(SaveMatrixToFile message) throws FileNotFoundException {
-        MatrixWriter.saveMatrixPart(message.matrix, message.nodeId, this.saveDirectory);
+        if (this.saveDirectory != null && !this.saveDirectory.isEmpty()) {
+            MatrixWriter.saveMatrixPart(message.matrix, message.nodeId, this.saveDirectory);
+        } else {
+            if (message.nodeId == 0) {
+                getContext().getLog().error("Writing output skipped", message.nodeId);
+            }
+        }
 
         parent.tell(new CannonActor.Stop());
 

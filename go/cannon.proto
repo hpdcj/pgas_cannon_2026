@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package cannon;
 
-option go_package = "mygomodule/cannon";
+option go_package = "cannon_module/cannon";
 
 service CannonService {
     rpc NodeReady(ReadyRequest) returns (ReadyResponse);
@@ -12,7 +12,7 @@ service CannonService {
 }
 
 message SendBlockRequest {
-    string nodeName = 1;
+    int32 nodeIndex = 1;
     string direction = 2;
     repeated double data = 3;
     string blockType = 4;
@@ -22,7 +22,7 @@ message SendBlockResponse {
 }
 
 message SyncRequest {
-    string nodeName = 1;
+    int32 nodeIndex = 1;
     int32 step = 2;
 }
 
@@ -31,17 +31,17 @@ message SyncResponse {
 }
 
 message ReadyRequest {
-    string nodeName = 1;
+    int32 nodeIndex = 1;
 }
 
 message ReadyResponse {
-    repeated string readyNodes = 1;
+    repeated int32 readyNodes = 1;
 }
 
 message DoneRequest {
-    string nodeName = 1;
+    int32 nodeIndex = 1;
 }
 
 message DoneResponse {
-    repeated string doneNodes = 1;
+    repeated int32 doneNodes = 1;
 }

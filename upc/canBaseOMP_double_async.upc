@@ -4,22 +4,16 @@
 #include <time.h>
 #include <omp.h>
 
-//upcc canBaseOMP_double_async.upc -o canBaseOMP_double_async.out --network=udp -Wp,"-DN=3600 -DblC=2" -Wc,"-fopenmp -Wall -O2" -Wl,"-fopenmp -Wall -O2"
+int N;
+int blC;
+int n;
+int nn;
 
-#define STR_HELPER(x) #x
-#define STR(x) STR_HELPER(x)
+strict shared [] double * strict shared *shared_A;
+strict shared [] double * strict shared *shared_B;
 
-#define MATRIX_DIR_PATH "/home/pionier/testUPC/" STR(N) "/" STR(blC)
-#define MAX_FILENAME_SIZE 125
-
-#define n (N / blC)
-#define nn (n * n)
-
-strict shared double shared_A[nn][THREADS];
-strict shared double shared_B[nn][THREADS];
-
-void readM(char *filename, double *Dest);
-void saveM(char *filename, double *Dest);
+void readM(char *filename, double *dest, int threadId);
+void saveM(char *filename, double *dest);
 
 void moveBefore(int myI, int myJ, double *A, double *B);
 
@@ -27,52 +21,60 @@ void cannon(int myI, int myJ, double *A, double *B, double *C);
 
 int main(int argc, char *argv[])
 {
-    struct timespec start, stop;
-    long long ansTime;
+    if (argc != 5) {
+        fprintf(stderr, "Usage:\n\t%s <size> <input-A.txt> <input-B.txt> <output-dir>\n", argv[0]);
+        return 1;
+    }
+    N = atoi(argv[1]);
+    char* inputA = argv[2];
+    char* inputB = argv[3];
+    char* outputDir = argv[4];blC = (int)sqrt(THREADS);
+
 
     struct timespec global_start;
     clock_gettime(CLOCK_MONOTONIC, &global_start);
 
-    double *A;  //podmacierz A
-    double *B;  //podmacierz B
-    double *C;  //podmacierz wynikowa
+    blC = (int)sqrt(THREADS);
+    n = N / blC;
+    nn = n * n;
 
-    int myI, myJ;
-
-    char filename[MAX_FILENAME_SIZE];
-
-    myI = MYTHREAD / blC;
-    myJ = MYTHREAD % blC;
+    int myI = MYTHREAD / blC;
+    int myJ = MYTHREAD % blC;
 
     //------------------------------//
     //DEKLARACJA DYNAMICZNYCH TABLIC//
     //------------------------------//
-    A = (double *)malloc(nn * sizeof(double));
-    B = (double *)malloc(nn * sizeof(double));
-    C = (double *)calloc(nn, sizeof(double));
-    upc_barrier;
+    shared_A = (strict shared [] double * strict shared *) upc_all_alloc(THREADS, sizeof(strict shared [] double *));
+    shared_A[MYTHREAD] = (strict shared [] double *) upc_alloc(nn * sizeof(double));
+
+    shared_B = (strict shared [] double * strict shared *) upc_all_alloc(THREADS, sizeof(strict shared [] double *));
+    shared_B[MYTHREAD] = (strict shared [] double *) upc_alloc(nn * sizeof(double));
+
+    double* A = (double *)malloc(nn * sizeof(double));
+    double* B = (double *)malloc(nn * sizeof(double));
+    double* C = (double *)calloc(nn, sizeof(double));
 
     //--------------------------------------//
     //         Czytanie danych              //
     //--------------------------------------//
-    snprintf(filename, sizeof(filename), "%s%s%d.txt", MATRIX_DIR_PATH, "/A", MYTHREAD);
-    readM(filename, A);
-
-    snprintf(filename, sizeof(filename), "%s%s%d.txt", MATRIX_DIR_PATH, "/B", MYTHREAD);
-    readM(filename, B);
+    readM(inputA, A, MYTHREAD);
+    readM(inputB, B, MYTHREAD);
 
     upc_barrier;
     moveBefore(myI, myJ, A, B);
 
     upc_barrier;
+    struct timespec start;
     clock_gettime(CLOCK_MONOTONIC, &start);
 
     #pragma omp parallel
     #pragma omp master
     cannon(myI, myJ, A, B, C);
 
+    struct timespec stop;
     clock_gettime(CLOCK_MONOTONIC, &stop);
-    ansTime = (stop.tv_sec - start.tv_sec) * 1000000000LL + (stop.tv_nsec - start.tv_nsec);
+
+    long long ansTime = (stop.tv_sec - start.tv_sec) * 1000000000LL + (stop.tv_nsec - start.tv_nsec);
     printf("[%d] TIME %lf\n", MYTHREAD, ansTime/1e9);
 
     upc_barrier;
@@ -80,9 +82,15 @@ int main(int argc, char *argv[])
     clock_gettime(CLOCK_MONOTONIC, &write_start);
 
     //Zapisywanie
-
-    snprintf(filename, sizeof(filename), "%s%s%d.txt", MATRIX_DIR_PATH, "/ans/C", MYTHREAD);
-    saveM(filename, C);
+    if (outputDir[0] == 0) {
+        if (MYTHREAD == 0) {
+            printf("Writing output skipped\n");
+        }
+    } else {
+        char filename[PATH_MAX];
+        snprintf(filename, sizeof(filename), "%s/C_%d.txt", outputDir, MYTHREAD);
+        saveM(filename, C);
+    }
 
     //Wyniki
 
@@ -106,33 +114,47 @@ int main(int argc, char *argv[])
     free(B);
     free(C);
 
+    upc_free((shared void *) shared_A[MYTHREAD]);
+    upc_free((shared void *) shared_B[MYTHREAD]);
+    //upc_barrier;
+    if (MYTHREAD == 0) {
+        upc_free((shared void *) shared_A);
+        upc_free((shared void *) shared_B);
+    }
+
     return 0;
 }
 //----------------------------------------//
 //----------------------------------------//
 
-void readM(char *filename, double *Dest)
+void readM(char *filename, double *dest, int threadId)
 {
-    FILE *f;
-
-    if((f = fopen(filename, "r")) == NULL)
-    {
+    FILE *f = fopen(filename, "r");
+    if(f == NULL) {
         printf("Cannot open file for reading: %s!\n", filename);
         exit(2);
     }
+    double dTmp;
 
-    for(int i = 0; i < n * n; i++)
-    {
-        if(fscanf(f, "%lf", &Dest[i]) != 1)
-        {
-            printf("Unable to read matrix: %s\n", filename);
-            exit(2);
-        }
+    // skip first threadId/blC lines:
+    int skipLines = n*(threadId/blC);
+    for (int i=0; i<skipLines; ++i) {
+        for (int j=0; j<N; ++j) fscanf(f, "%lf", &dTmp);
     }
+
+    int skipBef = n * (threadId % blC);
+    int skipAft = N - (skipBef+n);
+    int idx = 0;
+    for(int i = 0; i < n; i++) {
+        for (int j=0; j<skipBef; ++j) fscanf(f, "%lf", &dTmp);
+        for (int j=0; j<n; ++j) fscanf(f, "%lf", &dest[idx++]);
+        for (int j=0; j<skipAft; ++j) fscanf(f, "%lf", &dTmp);
+    }
+
     fclose(f);
 }
 
-void saveM(char *filename, double *Dest)
+void saveM(char *filename, double *dest)
 {
     FILE *f;
     int s = n * n;
@@ -151,7 +173,7 @@ void saveM(char *filename, double *Dest)
             fprintf(f, "\n");
             j = 0;
         }
-        fprintf(f, "%lf ", Dest[i]);
+        fprintf(f, "%lf ", dest[i]);
     }
     fclose(f);
 }
@@ -166,14 +188,16 @@ void moveBefore(int myI, int myJ, double *A, double *B)
 
     upc_barrier;
     //Wysyłam
-    upc_memput((shared void*)&shared_A[0][destA], (void*)A, sizeof(double) * nn);
-    upc_memput((shared void*)&shared_B[0][destB], (void*)B, sizeof(double) * nn);
+    upc_memput((shared void *) shared_A[destA], (void *) A, sizeof(double) * nn);
+    upc_memput((shared void *) shared_B[destB], (void *) B, sizeof(double) * nn);
 
     upc_barrier;
 
     //Odbieram
-    upc_memget((void*)A, (shared void*)&shared_A[0][MYTHREAD], sizeof(double) * nn);
-    upc_memget((void*)B, (shared void*)&shared_B[0][MYTHREAD], sizeof(double) * nn);
+//    upc_memget((void*)A, (shared void*)shared_A[MYTHREAD], sizeof(double) * nn);
+//    upc_memget((void*)B, (shared void*)shared_B[MYTHREAD], sizeof(double) * nn);
+    memcpy(A, (double *) shared_A[MYTHREAD], sizeof(double) * nn);
+    memcpy(B, (double *) shared_B[MYTHREAD], sizeof(double) * nn);
 }
 
 //----------------------------------------//
@@ -204,12 +228,13 @@ void cannon(int myI, int myJ, double *A, double *B, double *C)
 {
     int destA = myI * blC + ((myJ - 1 + blC) % blC);
     int destB = ((myI - 1 + blC) % blC) * blC + myJ;
+
     for(int p = 1; p <= blC; p++)
     {
         if (p < blC)
         {
-            upc_memput_nbi((shared void*)&shared_A[0][destA], (void*)A, sizeof(double) * nn);
-            upc_memput_nbi((shared void*)&shared_B[0][destB], (void*)B, sizeof(double) * nn);
+            upc_memput_nbi((shared void *) shared_A[destA], (void *) A, sizeof(double) * nn);
+            upc_memput_nbi((shared void *) shared_B[destB], (void *) B, sizeof(double) * nn);
         }
 
         multiplyOmp(A, B, C);
@@ -217,9 +242,11 @@ void cannon(int myI, int myJ, double *A, double *B, double *C)
         if (p < blC)
         {
             upc_synci();
-            upc_memget_nbi((void*)A, (shared void*)&shared_A[0][MYTHREAD], sizeof(double) * nn);
-            upc_memget_nbi((void*)B, (shared void*)&shared_B[0][MYTHREAD], sizeof(double) * nn);
-            upc_synci();
+//            upc_memget_nbi((void*)A, (shared void*)&shared_A[0][MYTHREAD], sizeof(double) * nn);
+//            upc_memget_nbi((void*)B, (shared void*)&shared_B[0][MYTHREAD], sizeof(double) * nn);
+            memcpy(A, (double *) shared_A[MYTHREAD], sizeof(double) * nn);
+            memcpy(B, (double *) shared_B[MYTHREAD], sizeof(double) * nn);
+//            upc_synci();
         }
         upc_barrier;
     }

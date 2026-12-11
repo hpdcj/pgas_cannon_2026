@@ -84,7 +84,7 @@ proc saveMatrixToFile(matrix: [1..N,1..N] real, filename: string) {
 // -----------------------------------------------------------------------------
 proc readFullMatrix(filename: string): [1..N, 1..N] real {
   var full: [1..N, 1..N] real;
-  var f = open(filename + "1.txt", ioMode.r);
+  var f = open(filename, ioMode.r);
   var reader = f.reader(locking=false);
   reader.read(full);
   reader.close();
@@ -173,7 +173,14 @@ proc collectiveShiftOptimized() {
 // -----------------------------------------------------------------------------
 // Główna procedura
 // -----------------------------------------------------------------------------
-proc main() {
+proc main(args: [] string) {
+  if args.size != 4 then
+    halt("Usage: ", args[0], " <input-A> <input-B> <output-dir>");
+
+  const matrixA = args[1];
+  const matrixB = args[2];
+  const results = args[3];
+
   writeln(
     ">>> Start programu: N=", N,
     ", K=", K,
@@ -202,10 +209,10 @@ proc main() {
   swLoad.start();
   sync {
     begin {
-      fullA = readFullMatrix("matrices/A");
+      fullA = readFullMatrix(matrixA);
     }
     begin {
-      fullB = readFullMatrix("matrices/B");
+      fullB = readFullMatrix(matrixB);
     }
   }
   swLoad.stop();
@@ -322,7 +329,7 @@ proc main() {
     var swSave = new stopwatch();
     swSave.start();
     const mergedC = mergeBlocksIntoMatrix(cBlocks);
-    saveMatrixToFile(mergedC, "result/full_result_matrix.txt");
+    saveMatrixToFile(mergedC, results + "/full_result_matrix.txt");
     swSave.stop();
     writeln(">>> Zapisano wynik => Czas zapisu = ", swSave.elapsed():string + " s.");
     writeln(

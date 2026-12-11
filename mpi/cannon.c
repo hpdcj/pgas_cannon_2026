@@ -222,6 +222,10 @@ int main(int argc, char *argv[]) {
         if (rank == 0) {
             printf("Print output takes %.6f\n", MPI_Wtime() - printStartTime);
         }
+    } else {
+        if (rank == 0) {
+            printf("Writing output skipped\n");
+        }
     }
 
     free(recvB);

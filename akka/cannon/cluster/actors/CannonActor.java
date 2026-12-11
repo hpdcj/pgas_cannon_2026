@@ -133,7 +133,7 @@ public class CannonActor extends AbstractBehavior<CannonActor.Command> {
 
         if (++this.currentIteration == 0) {
             this.C = new Matrix(A.getCols(), B.getRows(), 0);
-            getContext().getLog().info("CannonActor {} loaded matrices, starting calculating...", nodeId);
+            getContext().getLog().info("CannonActor {} loaded matrices, starting calculation...", nodeId);
             this.startTime = System.nanoTime();
 
             int leftShiftNodeIndex = Cannon.getLeftShiftReceiverIndexInFirstStep(this.nodeId, this.nodesInRow);

@@ -8,6 +8,12 @@ import java.util.Scanner;
 
 public class MatrixWriter {
     public static void saveMatrixPart(Matrix m, int placeId, String directoryPath) throws FileNotFoundException, IllegalArgumentException {
+        if (directoryPath == null || directoryPath.isEmpty()) {
+            if (placeId == 0) {
+                System.out.println("Writing output skipped");
+            }
+            return;
+        }
         File directory = new File(directoryPath);
         if (!directory.exists()) {
             throw new IllegalArgumentException(directoryPath + " not found!");

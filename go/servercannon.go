@@ -14,8 +14,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
-	pb "mygomodule/cannon" // Import wygenerowanego pakietu protobuf
+	pb "cannon_module/cannon" // Import wygenerowanego pakietu protobuf
 
 	"google.golang.org/grpc"
 )
@@ -25,30 +26,32 @@ type CannonServer struct {
 	pb.UnimplementedCannonServiceServer
 	isLog            bool
 	isSave           bool
-	hostPattern      string
-	nodeName         string
+    matrixA          string
+    matrixB          string
+    resultsDir       string
+	nodeIndex        int32
 	localABlock      [][]float64
 	localBBlock      [][]float64
 	localCBlock      [][]float64
-	neighbors        map[string]string
+	neighbors        map[string]int32
 	step             int32
 	totalSteps       int32
 	mutex            sync.RWMutex
 	neighborData     map[string]map[string][][]float64
-	neighborClient   map[string]pb.CannonServiceClient
+	neighborClient   map[int32]pb.CannonServiceClient
 	nodeRowIndex     int
 	nodeColIndex     int
 	totalNodesRows   int
 	totalNodesCols   int
-	allNodes         []string
-	allClients       map[string]pb.CannonServiceClient
-	readyNodes       map[string]bool
-	doneNodes        map[string]bool
-	neighborStepAcks map[string]int32
+	allNodes         []int32
+	allClients       map[int32]pb.CannonServiceClient
+	readyNodes       map[int32]bool
+	doneNodes        map[int32]bool
+	neighborStepAcks map[int32]int32
 	shiftedBlocks    map[string][]float64
 	receivedBlocks   map[string]map[string]map[string][][]float64
 	receivedBlocksCh map[string]map[string]chan [][]float64
-	nodeIPs          []string
+	nodeList         []string
 }
 
 // Metoda pomocnicza do wyświetlania logów
@@ -105,7 +108,7 @@ func (s *CannonServer) SendBlock(ctx context.Context, req *pb.SendBlockRequest) 
 	blockType := req.BlockType
 	dir := oppositeDirection(req.Direction) // Odbiorca otrzymuje z przeciwnym kierunku
 
-	s.debugLogf("Węzeł %s: SendBlock: Otrzymano blok %s od %s w kierunku %s", s.nodeName, blockType, req.NodeName, dir)
+	s.debugLogf("Węzeł %d: SendBlock: Otrzymano blok %s od %s w kierunku %s", s.nodeIndex, blockType, req.NodeIndex, dir)
 
 	// Umieszczamy otrzymany blok w kanale
 	s.receivedBlocksCh[blockType][dir] <- receivedMatrix
@@ -114,57 +117,57 @@ func (s *CannonServer) SendBlock(ctx context.Context, req *pb.SendBlockRequest) 
 }
 
 func (s *CannonServer) shiftBlockSend(direction string, blockType string, block [][]float64) {
-	neighborName := s.neighbors[direction]
-	neighborClient, exists := s.neighborClient[neighborName]
+	neighborIndex := s.neighbors[direction]
+	neighborClient, exists := s.neighborClient[neighborIndex]
 	if !exists || neighborClient == nil {
-		s.debugLogf("Węzeł %s: shiftBlockSend: Brak klienta gRPC dla sąsiada %s", s.nodeName, neighborName)
+		s.debugLogf("Węzeł %d: shiftBlockSend: Brak klienta gRPC dla sąsiada %d", s.nodeIndex, neighborIndex)
 		return
 	}
 
 	data := serializeMatrix(block)
 
-	s.debugLogf("Węzeł %s: shiftBlockSend: Wysyłamy blok %s w kierunku %s do %s: %v", s.nodeName, blockType, direction, neighborName, block)
+	s.debugLogf("Węzeł %d: shiftBlockSend: Wysyłamy blok %s w kierunku %s do %d: %v", s.nodeIndex, blockType, direction, neighborIndex, block)
 	req := &pb.SendBlockRequest{
-		NodeName:  s.nodeName,
+		NodeIndex:  s.nodeIndex,
 		Data:      data,
 		Direction: direction,
 		BlockType: blockType,
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
 	_, err := neighborClient.SendBlock(ctx, req)
 	if err != nil {
-		s.debugLogf("Węzeł %s: shiftBlockSend: Błąd podczas wysyłania bloku %s do %s: %v", s.nodeName, blockType, neighborName, err)
+		s.debugLogf("Węzeł %d: shiftBlockSend: Błąd podczas wysyłania bloku %s do %d: %v", s.nodeIndex, blockType, neighborIndex, err)
 	}
 }
 
 func (s *CannonServer) shiftBlockReceive(direction string, blockType string) [][]float64 {
-	s.debugLogf("Węzeł %s: shiftBlockReceive: Oczekiwanie na blok %s z kierunku %s", s.nodeName, blockType, direction)
+	s.debugLogf("Węzeł %d: shiftBlockReceive: Oczekiwanie na blok %s z kierunku %s", s.nodeIndex, blockType, direction)
 	select {
 	case block := <-s.receivedBlocksCh[blockType][direction]:
-		s.debugLogf("Węzeł %s: shiftBlockReceive: Otrzymano blok %s z kierunku %s: %v", s.nodeName, blockType, direction, block)
+		s.debugLogf("Węzeł %d: shiftBlockReceive: Otrzymano blok %s z kierunku %s: %v", s.nodeIndex, blockType, direction, block)
 		return block
-	case <-time.After(30 * time.Second):
-		s.debugLogf("Węzeł %s: shiftBlockReceive: Timeout podczas oczekiwania na blok %s z kierunku %s", s.nodeName, blockType, direction)
+	case <-time.After(90 * time.Second):
+		s.debugLogf("Węzeł %d: shiftBlockReceive: Timeout podczas oczekiwania na blok %s z kierunku %s", s.nodeIndex, blockType, direction)
 		return nil
 	}
 }
 
 func (s *CannonServer) exchangeBlocks() {
-	s.debugLogf("Węzeł %s: exchangeBlocks: Wysyłanie A w lewo i B w górę", s.nodeName)
+	s.debugLogf("Węzeł %d: exchangeBlocks: Wysyłanie A w lewo i B w górę", s.nodeIndex)
 	s.shiftBlockSend("left", "A", s.localABlock)
 	s.shiftBlockSend("up", "B", s.localBBlock)
 
-	s.debugLogf("Węzeł %s: exchangeBlocks: Odbiór A z prawej i B z dołu", s.nodeName)
+	s.debugLogf("Węzeł %d: exchangeBlocks: Odbiór A z prawej i B z dołu", s.nodeIndex)
 	newA := s.shiftBlockReceive("right", "A")
 	newB := s.shiftBlockReceive("down", "B")
 	if newA == nil {
-		s.debugLogf("Węzeł %s: exchangeBlocks: Otrzymano nil jako nowy blok A z prawej!", s.nodeName)
+		s.debugLogf("Węzeł %d: exchangeBlocks: Otrzymano nil jako nowy blok A z prawej!", s.nodeIndex)
 	}
 	if newB == nil {
-		s.debugLogf("Węzeł %s: exchangeBlocks: Otrzymano nil jako nowy blok B z dołu!", s.nodeName)
+		s.debugLogf("Węzeł %d: exchangeBlocks: Otrzymano nil jako nowy blok B z dołu!", s.nodeIndex)
 	}
 	s.localABlock = newA
 	s.localBBlock = newB
@@ -177,8 +180,8 @@ func (s *CannonServer) SyncStep(ctx context.Context, req *pb.SyncRequest) (*pb.S
 	defer s.mutex.Unlock()
 
 	// Sprawdzamy, czy nadawca jest sąsiadem
-	if _, isNeighbor := s.neighborClient[req.NodeName]; isNeighbor {
-		s.neighborStepAcks[req.NodeName] = req.Step
+	if _, isNeighbor := s.neighborClient[req.NodeIndex]; isNeighbor {
+		s.neighborStepAcks[req.NodeIndex] = req.Step
 	}
 
 	return &pb.SyncResponse{
@@ -187,7 +190,7 @@ func (s *CannonServer) SyncStep(ctx context.Context, req *pb.SyncRequest) (*pb.S
 }
 
 func (s *CannonServer) syncStepWithNeighbors() {
-	s.debugLogf("Węzeł %s: Synchronizacja kroku %d z sąsiadami.", s.nodeName, s.step)
+	s.debugLogf("Węzeł %d: Synchronizacja kroku %d z sąsiadami.", s.nodeIndex, s.step)
 	var wg sync.WaitGroup
 
 	s.mutex.Lock()
@@ -195,15 +198,15 @@ func (s *CannonServer) syncStepWithNeighbors() {
 	s.mutex.Unlock()
 
 	// Wysyłamy SyncStep tylko do sąsiadów
-	for neighborName, client := range s.neighborClient {
+	for neighborIndex, client := range s.neighborClient {
 		if client == nil {
 			continue
 		}
 		wg.Add(1)
-		go func(neighborName string, client pb.CannonServiceClient) {
+		go func(neighborIndex int32, client pb.CannonServiceClient) {
 			defer wg.Done()
 			req := &pb.SyncRequest{
-				NodeName: s.nodeName,
+				NodeIndex: s.nodeIndex,
 				Step:     currentStep,
 			}
 
@@ -211,9 +214,9 @@ func (s *CannonServer) syncStepWithNeighbors() {
 			defer cancel()
 			_, err := client.SyncStep(ctx, req)
 			if err != nil {
-				s.debugLogf("Węzeł %s: Błąd podczas sync z %s: %v", s.nodeName, neighborName, err)
+				s.debugLogf("Węzeł %d: Błąd podczas sync z %d: %v", s.nodeIndex, neighborIndex, err)
 			}
-		}(neighborName, client)
+		}(neighborIndex, client)
 	}
 	wg.Wait()
 
@@ -221,8 +224,8 @@ func (s *CannonServer) syncStepWithNeighbors() {
 	for {
 		s.mutex.Lock()
 		allSynced := true
-		for neighborName := range s.neighborClient {
-			if s.neighborStepAcks[neighborName] < currentStep {
+		for neighborIndex := range s.neighborClient {
+			if s.neighborStepAcks[neighborIndex] < currentStep {
 				allSynced = false
 				break
 			}
@@ -235,18 +238,18 @@ func (s *CannonServer) syncStepWithNeighbors() {
 		time.Sleep(100 * time.Millisecond)
 	}
 
-	s.debugLogf("Węzeł %s: Synchronizacja kroku %d z sąsiadami zakończona.", s.nodeName, currentStep)
+	s.debugLogf("Węzeł %d: Synchronizacja kroku %d z sąsiadami zakończona.", s.nodeIndex, currentStep)
 }
 
 func (s *CannonServer) NodeReady(ctx context.Context, req *pb.ReadyRequest) (*pb.ReadyResponse, error) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
-	s.debugLogf("Węzeł %s: Otrzymano NodeReady od %s.", s.nodeName, req.NodeName)
+	s.debugLogf("Węzeł %d: Otrzymano NodeReady od %s.", s.nodeIndex, req.NodeIndex)
 
-	s.readyNodes[req.NodeName] = true
+	s.readyNodes[req.NodeIndex] = true
 
-	readyNodesList := []string{}
+	readyNodesList := []int32{}
 	for node, ready := range s.readyNodes {
 		if ready {
 			readyNodesList = append(readyNodesList, node)
@@ -262,27 +265,27 @@ func (s *CannonServer) waitForAllNodesReady() {
 	var wg sync.WaitGroup
 
 	s.mutex.Lock()
-	s.readyNodes = make(map[string]bool)
-	s.readyNodes[s.nodeName] = true
+	s.readyNodes = make(map[int32]bool)
+	s.readyNodes[s.nodeIndex] = true
 	allNodesCount := len(s.allNodes)
 	s.mutex.Unlock()
 
-	for nodeName, client := range s.allClients {
-		if nodeName == s.nodeName || client == nil {
+	for nodeIndex, client := range s.allClients {
+		if nodeIndex == s.nodeIndex || client == nil {
 			continue
 		}
 		wg.Add(1)
-		go func(nodeName string, client pb.CannonServiceClient) {
+		go func(nodeIndex int32, client pb.CannonServiceClient) {
 			defer wg.Done()
 			req := &pb.ReadyRequest{
-				NodeName: s.nodeName,
+				NodeIndex: s.nodeIndex,
 			}
 			for {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				resp, err := client.NodeReady(ctx, req)
 				cancel()
 				if err != nil {
-					s.debugLogf("Węzeł %s: Błąd podczas komunikacji z %s w waitForAllNodesReady: %v", s.nodeName, nodeName, err)
+					s.debugLogf("Węzeł %d: Błąd podczas komunikacji z %d w waitForAllNodesReady: %v", s.nodeIndex, nodeIndex, err)
 					time.Sleep(1 * time.Second)
 					continue
 				}
@@ -294,7 +297,7 @@ func (s *CannonServer) waitForAllNodesReady() {
 				s.mutex.Unlock()
 				break
 			}
-		}(nodeName, client)
+		}(nodeIndex, client)
 	}
 
 	wg.Wait()
@@ -311,17 +314,17 @@ func (s *CannonServer) waitForAllNodesReady() {
 		time.Sleep(500 * time.Millisecond)
 	}
 
-	s.debugLogf("Węzeł %s: Wszystkie węzły są gotowe. Rozpoczynamy obliczenia.", s.nodeName)
+	s.debugLogf("Węzeł %d: Wszystkie węzły są gotowe. Rozpoczynamy obliczenia.", s.nodeIndex)
 }
 
 func (s *CannonServer) NodeDone(ctx context.Context, req *pb.DoneRequest) (*pb.DoneResponse, error) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
-	s.debugLogf("Węzeł %s: Otrzymano NodeDone od %s.", s.nodeName, req.NodeName)
-	s.doneNodes[req.NodeName] = true
+	s.debugLogf("Węzeł %d: Otrzymano NodeDone od %d.", s.nodeIndex, req.NodeIndex)
+	s.doneNodes[req.NodeIndex] = true
 
-	var doneList []string
+	var doneList []int32
 	for node, done := range s.doneNodes {
 		if done {
 			doneList = append(doneList, node)
@@ -335,24 +338,24 @@ func (s *CannonServer) waitForAllNodesDone() {
 	var wg sync.WaitGroup
 
 	s.mutex.Lock()
-	s.doneNodes[s.nodeName] = true
+	s.doneNodes[s.nodeIndex] = true
 	total := len(s.allNodes)
 	s.mutex.Unlock()
 
-	for nodeName, client := range s.allClients {
-		if nodeName == s.nodeName || client == nil {
+	for nodeIndex, client := range s.allClients {
+		if nodeIndex == s.nodeIndex || client == nil {
 			continue
 		}
 		wg.Add(1)
-		go func(nodeName string, client pb.CannonServiceClient) {
+		go func(nodeIndex int32, client pb.CannonServiceClient) {
 			defer wg.Done()
-			req := &pb.DoneRequest{NodeName: s.nodeName}
+			req := &pb.DoneRequest{NodeIndex: s.nodeIndex}
 			for {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				resp, err := client.NodeDone(ctx, req)
 				cancel()
 				if err != nil {
-					s.debugLogf("Węzeł %s: błąd NodeDone do %s: %v", s.nodeName, nodeName, err)
+					s.debugLogf("Węzeł %d: błąd NodeDone do %d: %v", s.nodeIndex, nodeIndex, err)
 					time.Sleep(1 * time.Second)
 					continue
 				}
@@ -363,7 +366,7 @@ func (s *CannonServer) waitForAllNodesDone() {
 				s.mutex.Unlock()
 				break
 			}
-		}(nodeName, client)
+		}(nodeIndex, client)
 	}
 
 	wg.Wait()
@@ -377,37 +380,28 @@ func (s *CannonServer) waitForAllNodesDone() {
 		time.Sleep(500 * time.Millisecond)
 	}
 
-	s.debugLogf("Węzeł %s: Wszystkie węzły zakończyły obliczenia.", s.nodeName)
+	s.debugLogf("Węzeł %d: Wszystkie węzły zakończyły obliczenia.", s.nodeIndex)
 }
 
 func (s *CannonServer) initializeConnections(port string) {
-	neighborSet := make(map[string]bool)
-	for _, neighborName := range s.neighbors {
-		neighborSet[neighborName] = true
+	neighborSet := make(map[int32]bool)
+	for _, neighborIndex := range s.neighbors {
+		neighborSet[neighborIndex] = true
 	}
 
-	for _, nodeName := range s.allNodes {
-		if nodeName == s.nodeName {
+	for _, neighborIndex := range s.allNodes {
+		if neighborIndex == s.nodeIndex {
 			continue // Pomijamy połączenie do samego siebie
 		}
 
-		neighborIndex, err := strconv.Atoi(strings.Split(nodeName, " ")[1])
-		if err != nil {
-			log.Fatalf("Nieprawidłowa nazwa węzła: %v", err)
-		}
-
 		var address string
-		if len(s.nodeIPs) > 0 {
-			if neighborIndex-1 < len(s.nodeIPs) {
-				address = fmt.Sprintf("%s:%s", strings.TrimSpace(s.nodeIPs[neighborIndex-1]), port)
-			} else {
-				log.Fatalf("Brak adresu IP dla węzła %s (indeks %d poza zakresem)", nodeName, neighborIndex)
-			}
+		if neighborIndex < int32(len(s.nodeList)) {
+			address = fmt.Sprintf("%s:%s", strings.TrimSpace(s.nodeList[neighborIndex]), port)
 		} else {
-			address = fmt.Sprintf("%s:%s", fmt.Sprintf(s.hostPattern, neighborIndex), port)
+			log.Fatalf("Brak adresu IP dla węzła (indeks %d poza zakresem)", neighborIndex)
 		}
 
-		s.debugLogf("Węzeł %s - łączę się z %s pod adresem %s", s.nodeName, nodeName, address)
+		s.debugLogf("Węzeł %d - łączę się z %d pod adresem %s", s.nodeIndex, neighborIndex, address)
 
 		var conn *grpc.ClientConn
 		var errDial error
@@ -425,32 +419,32 @@ func (s *CannonServer) initializeConnections(port string) {
 			)
 			cancel()
 			if errDial != nil {
-				s.debugLogf("Węzeł %s: Nie można połączyć z %s (%s): %v", s.nodeName, nodeName, address, errDial)
+				s.debugLogf("Węzeł %d: Nie można połączyć z %d (%s): %v", s.nodeIndex, neighborIndex, address, errDial)
 				time.Sleep(1 * time.Second)
 				continue
 			}
 			client := pb.NewCannonServiceClient(conn)
-			s.allClients[nodeName] = client
+			s.allClients[neighborIndex] = client
 
 			// Sprawdź, czy jest sąsiadem
-			if neighborSet[nodeName] {
-				s.neighborClient[nodeName] = client
-				s.debugLogf("Węzeł %s: Nawiązano połączenie z sąsiadem %s.", s.nodeName, nodeName)
+			if neighborSet[neighborIndex] {
+				s.neighborClient[neighborIndex] = client
+				s.debugLogf("Węzeł %d: Nawiązano połączenie z sąsiadem %d.", s.nodeIndex, neighborIndex)
 			} else {
-				s.debugLogf("Węzeł %s: Nawiązano połączenie z węzłem %s (nie sąsiad).", s.nodeName, nodeName)
+				s.debugLogf("Węzeł %d: Nawiązano połączenie z węzłem %d (nie sąsiad).", s.nodeIndex, neighborIndex)
 			}
 
 			success = true
 			break
 		}
 		if !success {
-			log.Fatalf("Węzeł %s: Nie udało się nawiązać połączenia z węzłem %s po %d próbach.", s.nodeName, nodeName, maxRetries)
+			log.Fatalf("Węzeł %d: Nie udało się nawiązać połączenia z węzłem %d po %d próbach.", s.nodeIndex, neighborIndex, maxRetries)
 		}
 	}
 
 	// Po zainicjalizowaniu sąsiadów, wypisz ich
-	for dir, neighborName := range s.neighbors {
-		s.debugLogf("Węzeł %s: Sąsiad w kierunku %s to %s", s.nodeName, dir, neighborName)
+	for dir, neighborIndex := range s.neighbors {
+		s.debugLogf("Węzeł %d: Sąsiad w kierunku %d to %d", s.nodeIndex, dir, neighborIndex)
 	}
 }
 
@@ -480,81 +474,73 @@ func (s *CannonServer) getBlockSize() int {
 }
 
 func main() {
-	isLog := flag.Bool("isLog", false, "Czy wyświetlać logi")
-	hostPattern := flag.String("hostPattern", "go-node-%d", "Wzorzec adresów dla węzłów (%d to indeks węzła)")
-	isSave := flag.Bool("isSave", true, "Czy zapisać wynik do pliku")
+    isLog := flag.Bool("isLog", false, "Czy wyświetlać logi")
+    isSave := flag.Bool("isSave", true, "Czy zapisać wynik do pliku")
+    size := flag.Int("size", 100, "Rozmiar boku macierzy (N)")
+    matrixA := flag.String("matrixA", "", "Plik tekstowy z macierzą A")
+    matrixB := flag.String("matrixB", "", "Plik tekstowy z macierzą B")
+    resultsDir := flag.String("resultsDir", "", "Katalog na rezultaty")
+    nodeListStr := flag.String("nodeList", "", "Lista adresów (lub hostów) węzłów oddzielonych odstępem")
 
-	nodeIPsStr := flag.String("nodeIPs", "", "Lista adresów (lub hostów) węzłów oddzielonych przecinkami. Jeśli podana, zastępuje hostPattern")
+    flag.Parse()
 
-	flag.Parse()
+    port := os.Getenv("SERVER_PORT")
+    if os.Getenv("NODE_INDEX")=="" || port == "" {
+        log.Fatal("Zmienne środowiskowe NODE_INDEX i SERVER_PORT muszą być ustawione")
+    }
 
-	nodeName := os.Getenv("NODE_NAME")
-	port := os.Getenv("SERVER_PORT")
-	totalNodesStr := os.Getenv("TOTAL_NODES")
-
-	if nodeName == "" || port == "" {
-		log.Fatal("Zmienne środowiskowe NODE_NAME i SERVER_PORT muszą być ustawione")
-	}
-
-	totalNodes := 9
-	if totalNodesStr != "" {
-		var err error
-		totalNodes, err = strconv.Atoi(totalNodesStr)
-		if err != nil {
-			log.Fatalf("Nieprawidłowa wartość TOTAL_NODES: %v", err)
-		}
-	}
-
-	nodeIndex, err := strconv.Atoi(strings.Split(nodeName, " ")[1])
-	if err != nil {
-		log.Fatalf("Nieprawidłowy numer w NODE_NAME: %v", err)
-	}
+    nodeIndex, err := strconv.Atoi(os.Getenv("NODE_INDEX"))
+    if err != nil {
+        log.Fatalf("Nieprawidłowy numer w NODE_INDEX: %v", err)
+    }
+    
+    // Parsowanie nodeList
+    nodeList := strings.FieldsFunc(*nodeListStr, func(r rune) bool {
+        return r == ',' || unicode.IsSpace(r)
+    })
+    totalNodes := len(nodeList)
+    if (nodeIndex == 0) {
+        log.Printf("Uruchomienie programu na %d węzłach: %v", totalNodes, nodeList)
+    }
 
 	// Sprawdzamy, czy totalNodes to kwadrat
 	totalNodesRows := intSqrt(totalNodes)
 	totalNodesCols := totalNodesRows
 
-	// Tworzymy listę wszystkich węzłów
-	totalNodesList := make([]string, totalNodes)
-	for i := 1; i <= totalNodes; i++ {
-		totalNodesList[i-1] = fmt.Sprintf("Node %d", i)
-	}
+    // Tworzymy listę wszystkich węzłów
+    totalNodesList := make([]int32, totalNodes)
+    for i := 0; i < totalNodes; i++ {
+        totalNodesList[i] = int32(i)
+    }
 
 	// Obliczamy rowIndex, colIndex w siatce
-	nodeRowIndex := (nodeIndex - 1) / totalNodesCols
-	nodeColIndex := (nodeIndex - 1) % totalNodesCols
-
-	// Parsowanie nodeIPs - jeśli flaga została podana
-	var nodeIPs []string
-	if *nodeIPsStr != "" {
-		parts := strings.Split(*nodeIPsStr, ",")
-		for _, part := range parts {
-			nodeIPs = append(nodeIPs, strings.TrimSpace(part))
-		}
-	}
+	nodeRowIndex := nodeIndex / totalNodesCols
+	nodeColIndex := nodeIndex % totalNodesCols
 
 	server := &CannonServer{
-		isLog:            *isLog,
-		isSave:           *isSave,
-		hostPattern:      *hostPattern,
-		nodeName:         nodeName,
+		isLog:           *isLog,
+		isSave:          *isSave,
+        matrixA:         *matrixA,
+        matrixB:         *matrixB,
+        resultsDir:      *resultsDir,
+		nodeIndex:        int32(nodeIndex),
 		step:             0,
 		totalSteps:       int32(totalNodesRows),
 		neighbors:        getNeighbors(nodeRowIndex, nodeColIndex, totalNodesRows, totalNodesCols),
 		neighborData:     make(map[string]map[string][][]float64),
-		neighborClient:   make(map[string]pb.CannonServiceClient),
+		neighborClient:   make(map[int32]pb.CannonServiceClient),
 		nodeRowIndex:     nodeRowIndex,
 		nodeColIndex:     nodeColIndex,
 		totalNodesRows:   totalNodesRows,
 		totalNodesCols:   totalNodesCols,
-		allClients:       make(map[string]pb.CannonServiceClient),
-		readyNodes:       make(map[string]bool),
-		doneNodes:        make(map[string]bool),
-		neighborStepAcks: make(map[string]int32),
+		allClients:       make(map[int32]pb.CannonServiceClient),
+		readyNodes:       make(map[int32]bool),
+		doneNodes:        make(map[int32]bool),
+		neighborStepAcks: make(map[int32]int32),
 		allNodes:         totalNodesList,
 		shiftedBlocks:    make(map[string][]float64),
 		receivedBlocks:   make(map[string]map[string]map[string][][]float64),
-		nodeIPs:          nodeIPs,
+		nodeList:         nodeList,
 	}
 
 	// Kanały do odbierania bloków
@@ -569,19 +555,19 @@ func main() {
 	}
 
 	for _, name := range server.allNodes {
-		if name != server.nodeName {
+		if name != server.nodeIndex {
 			server.neighborStepAcks[name] = -1 // Inicjalizujemy na -1
 		}
 	}
 
-	log.Printf("Węzeł %s: Uruchomienie programu.", nodeName)
+	log.Printf("Węzeł %d: Uruchomienie programu.", nodeIndex)
 
 	dataStart := time.Now()
 	// Wczytujemy pliki A i B (np. A<nodeIndex>.txt, B<nodeIndex>.txt)
-	server.localABlock, server.localBBlock = server.initializeLocalBlocks(nodeIndex)
+	server.localABlock, server.localBBlock = server.initializeLocalBlocks(nodeIndex, totalNodes, *size)
 	// Zakończenie pomiaru
 	dataElapsed := time.Since(dataStart)
-	log.Printf("Węzeł %s: Czas wczytywania bloków A/B = %v s", nodeName, dataElapsed.Seconds())
+	log.Printf("Węzeł %d: Czas wczytywania bloków A/B = %v s", nodeIndex, dataElapsed.Seconds())
 
 	// Inicjalizujemy macierz C zerami
 	server.localCBlock = server.initializeZeroMatrix()
@@ -596,7 +582,7 @@ func main() {
 		grpc.MaxSendMsgSize(2*1024*1024*1024), // 2 GB
 	)
 	pb.RegisterCannonServiceServer(grpcServer, server)
-	log.Printf("Węzeł %s: Uruchamianie serwera gRPC na porcie %s", server.nodeName, port)
+	log.Printf("Węzeł %d: Uruchamianie serwera gRPC na porcie %s", server.nodeIndex, port)
 
 	go func() {
 		if err := grpcServer.Serve(lis); err != nil {
@@ -618,18 +604,18 @@ func main() {
 	compStart := time.Now()
 	server.runCannonAlgorithm()
 	compElapsed := time.Since(compStart)
-	log.Printf("Węzeł %s: Czas wykonywania algorytmu Cannona = %v s", nodeName, compElapsed.Seconds())
+	log.Printf("Węzeł %d: Czas wykonywania algorytmu Cannona = %v s", nodeIndex, compElapsed.Seconds())
 
 	server.waitForAllNodesDone()
 
 	// Sprzątanie i zamknięcie
 	grpcServer.Stop()
-	log.Printf("Węzeł %s: Proces zakończony.", server.nodeName)
+	log.Printf("Węzeł %d: Proces zakończony.", server.nodeIndex)
 	os.Exit(0)
 }
 
 func (s *CannonServer) runCannonAlgorithm() {
-	s.debugLogf("Węzeł %s: Rozpoczynamy algorytm Cannona. TotalSteps=%d", s.nodeName, s.totalSteps)
+	s.debugLogf("Węzeł %d: Rozpoczynamy algorytm Cannona. TotalSteps=%d", s.nodeIndex, s.totalSteps)
 
 	// Wykonujemy initialShift na starcie
 	s.initialShift()
@@ -641,51 +627,55 @@ func (s *CannonServer) runCannonAlgorithm() {
 
 		// Dla kroków > 0 przesuwamy bloki przed mnożeniem
 		if step > 0 {
-			s.debugLogf("Węzeł %s: Krok %d: Przesuwamy bloki A i B.", s.nodeName, step)
+			s.debugLogf("Węzeł %d: Krok %d: Przesuwamy bloki A i B.", s.nodeIndex, step)
 			s.exchangeBlocks()
 		}
 
-		s.debugLogf("Węzeł %s: *** Krok %d: Rozpoczynamy mnożenie bloków ***", s.nodeName, step)
+		s.debugLogf("Węzeł %d: *** Krok %d: Rozpoczynamy mnożenie bloków ***", s.nodeIndex, step)
 		partialResult := s.multiplyLocalBlocks()
 
-		s.debugLogf("Węzeł %s: Krok %d: Wynik mnożenia przed dodaniem do C: %v", s.nodeName, step, partialResult)
+		s.debugLogf("Węzeł %d: Krok %d: Wynik mnożenia przed dodaniem do C: %v", s.nodeIndex, step, partialResult)
 		s.addToLocalCBlock(partialResult)
 
-		s.debugLogf("Węzeł %s: Krok %d zakończony, C: %v", s.nodeName, step, s.localCBlock)
+		s.debugLogf("Węzeł %d: Krok %d zakończony, C: %v", s.nodeIndex, step, s.localCBlock)
 	}
 
 	if s.isSave {
 		s.saveLocalCBlock()
-	}
-	log.Printf("Węzeł %s: Algorytm Cannona zakończony.", s.nodeName)
+	} else {
+        if s.nodeIndex == 0 {
+            log.Printf("Writing output skipped")
+        }
+    }
+	log.Printf("Węzeł %d: Algorytm Cannona zakończony.", s.nodeIndex)
 }
 
 func (s *CannonServer) initialShift() {
-	s.debugLogf("Węzeł %s: Rozpoczynamy initialShift. Początkowe A=%v, B=%v", s.nodeName, s.localABlock, s.localBBlock)
+	s.debugLogf("Węzeł %d: Rozpoczynamy initialShift. Początkowe A=%v, B=%v", s.nodeIndex, s.localABlock, s.localBBlock)
 	// Przesunięcia wstępne dla A
 	for i := 0; i < s.nodeRowIndex; i++ {
-		s.debugLogf("Węzeł %s: initialShift: Przesunięcie A w lewo nr %d", s.nodeName, i+1)
+		s.debugLogf("Węzeł %d: initialShift: Przesunięcie A w lewo nr %d", s.nodeIndex, i+1)
 		s.shiftBlockSend("left", "A", s.localABlock)
 		newA := s.shiftBlockReceive("right", "A")
 		if newA == nil {
-			s.debugLogf("Węzeł %s: initialShift: Otrzymano nil jako nowy blok A po przesunięciu w lewo, iteracja %d", s.nodeName, i+1)
+			s.debugLogf("Węzeł %d: initialShift: Otrzymano nil jako nowy blok A po przesunięciu w lewo, iteracja %d", s.nodeIndex, i+1)
 		}
 		s.localABlock = newA
 	}
 
 	// Przesunięcia wstępne dla B
 	for j := 0; j < s.nodeColIndex; j++ {
-		s.debugLogf("Węzeł %s: initialShift: Przesunięcie B w górę nr %d", s.nodeName, j+1)
+		s.debugLogf("Węzeł %d: initialShift: Przesunięcie B w górę nr %d", s.nodeIndex, j+1)
 		s.shiftBlockSend("up", "B", s.localBBlock)
 		newB := s.shiftBlockReceive("down", "B")
 		if newB == nil {
-			s.debugLogf("Węzeł %s: initialShift: Otrzymano nil jako nowy blok B po przesunięciu w górę, iteracja %d", s.nodeName, j+1)
+			s.debugLogf("Węzeł %d: initialShift: Otrzymano nil jako nowy blok B po przesunięciu w górę, iteracja %d", s.nodeIndex, j+1)
 		}
 		s.localBBlock = newB
 	}
 
 	s.syncStepWithNeighbors()
-	s.debugLogf("Węzeł %s: initialShift zakończony. A=%v, B=%v", s.nodeName, s.localABlock, s.localBBlock)
+	s.debugLogf("Węzeł %d: initialShift zakończony. A=%v, B=%v", s.nodeIndex, s.localABlock, s.localBBlock)
 }
 
 func (s *CannonServer) multiplyLocalBlocks() [][]float64 {
@@ -755,26 +745,26 @@ func (s *CannonServer) addToLocalCBlock(partialResult [][]float64) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
-	s.debugLogf("Węzeł %s: addToLocalCBlock: Dodajemy do C: %v, C przed dodaniem: %v", s.nodeName, partialResult, s.localCBlock)
+	s.debugLogf("Węzeł %d: addToLocalCBlock: Dodajemy do C: %v, C przed dodaniem: %v", s.nodeIndex, partialResult, s.localCBlock)
 	size := len(partialResult)
 	for i := 0; i < size; i++ {
 		for j := 0; j < size; j++ {
 			s.localCBlock[i][j] += partialResult[i][j]
 		}
 	}
-	s.debugLogf("Węzeł %s: addToLocalCBlock: C po dodaniu: %v", s.nodeName, s.localCBlock)
+	s.debugLogf("Węzeł %d: addToLocalCBlock: C po dodaniu: %v", s.nodeIndex, s.localCBlock)
 }
 
 func (s *CannonServer) saveLocalCBlock() {
-	err := os.MkdirAll("result", os.ModePerm)
+	err := os.MkdirAll(s.resultsDir, os.ModePerm)
 	if err != nil {
-		log.Fatalf("Węzeł %s: Nie można utworzyć katalogu 'result': %v", s.nodeName, err)
+		log.Fatalf("Węzeł %d: Nie można utworzyć katalogu '%s': %v", s.nodeIndex, s.resultsDir, err)
 	}
 
-	filename := fmt.Sprintf("result/result_block_%d_%d.txt", s.nodeRowIndex+1, s.nodeColIndex+1)
+	filename := fmt.Sprintf("%s/result_block_%d_%d.txt", s.resultsDir, s.nodeRowIndex+1, s.nodeColIndex+1)
 	file, err := os.Create(filename)
 	if err != nil {
-		log.Fatalf("Węzeł %s: Nie można utworzyć pliku %s: %v", s.nodeName, filename, err)
+		log.Fatalf("Węzeł %d: Nie można utworzyć pliku %s: %v", s.nodeIndex, filename, err)
 	}
 	defer file.Close()
 
@@ -793,17 +783,14 @@ func (s *CannonServer) saveLocalCBlock() {
 	}
 	writer.Flush()
 
-	s.debugLogf("Węzeł %s: Zapisano wynikowy blok macierzy C do pliku %s", s.nodeName, filename)
+	s.debugLogf("Węzeł %d: Zapisano wynikowy blok macierzy C do pliku %s", s.nodeIndex, filename)
 }
 
-func (s *CannonServer) initializeLocalBlocks(nodeIndex int) ([][]float64, [][]float64) {
-	aFile := fmt.Sprintf("matrices/A%d.txt", nodeIndex)
-	bFile := fmt.Sprintf("matrices/B%d.txt", nodeIndex)
+func (s *CannonServer) initializeLocalBlocks(nodeIndex int, nodeCount int, size int) ([][]float64, [][]float64) {
+    s.debugLogf("Węzeł %d: Wczytywanie bloku A z pliku %s i B z pliku %s", nodeIndex, s.matrixA, s.matrixB)
 
-	s.debugLogf("Węzeł %d: Wczytywanie bloku A z pliku %s i B z pliku %s", nodeIndex, aFile, bFile)
-
-	blockA := readSingleBlock(aFile)
-	blockB := readSingleBlock(bFile)
+    blockA := readSingleBlock(s.matrixA, nodeIndex, nodeCount, size)
+    blockB := readSingleBlock(s.matrixB, nodeIndex, nodeCount, size)
 
 	s.debugLogf("Węzeł %d: Blok A: %v", nodeIndex, blockA)
 	s.debugLogf("Węzeł %d: Blok B: %v", nodeIndex, blockB)
@@ -811,60 +798,52 @@ func (s *CannonServer) initializeLocalBlocks(nodeIndex int) ([][]float64, [][]fl
 	return blockA, blockB
 }
 
-func readSingleBlock(filename string) [][]float64 {
+func readSingleBlock(filename string, nodeIndex int, nodeCount int, size int) [][]float64 {
 	file, err := os.Open(filename)
 	if err != nil {
 		log.Fatalf("Nie można otworzyć pliku %s: %v", filename, err)
 	}
 	defer file.Close()
 
-	var block [][]float64
+    q := intSqrt(nodeCount)
+	blockSize := size / q
+	blockRow := nodeIndex / q
+	blockCol := nodeIndex % q
+
+	rowStart := blockRow * blockSize
+	rowEnd := rowStart + blockSize
+	colStart := blockCol * blockSize
+	colEnd := colStart + blockSize
+
+	block := make([][]float64, blockSize)
+	for i := range block {
+		block[i] = make([]float64, blockSize)
+	}
+
+
 	scanner := bufio.NewScanner(file)
-	lineNumber := 0
-
-	var rows int // Będziemy sprawdzać kwadratowość
-	for scanner.Scan() {
-		line := scanner.Text()
-		lineNumber++
-		trimmed := strings.TrimSpace(line)
-		if len(trimmed) == 0 {
-			// Dla pojedynczych bloków zakładamy brak pustych linii
-			continue
-		}
-		numbers := strings.Fields(trimmed)
-		if rows == 0 {
-			rows = len(numbers) // Liczba kolumn w pierwszym wierszu
-		}
-		row := make([]float64, len(numbers))
-		for i, numStr := range numbers {
-			val, err := strconv.ParseFloat(numStr, 64)
-			if err != nil {
-				log.Fatalf("Nieprawidłowa liczba w pliku %s (linia %d): %v",
-					filename, lineNumber, err)
+	scanner.Split(bufio.ScanWords)
+	for r := 0; r < rowEnd; r++ { 
+		for c := 0; c < size; c++ {
+			if !scanner.Scan() {
+				log.Fatalf("Nieoczekiwany koniec pliku na wierszu %d, kolumnie %d", r, c)
 			}
-			row[i] = val
-		}
-		if len(row) != rows {
-			log.Fatalf("W pliku %s, linia %d: oczekiwano %d kolumn, a jest %d",
-				filename, lineNumber, rows, len(row))
-		}
-		block = append(block, row)
-	}
-	if err := scanner.Err(); err != nil {
-		log.Fatalf("Błąd odczytu pliku %s: %v", filename, err)
-	}
 
-	// Sprawdzam kwadratowość
-	if len(block) != rows {
-		log.Fatalf("Blok w pliku %s nie jest kwadratowy: %d wierszy vs. %d kolumn",
-			filename, len(block), rows)
+			if r >= rowStart && c >= colStart && c < colEnd {
+				val, err := strconv.ParseFloat(scanner.Text(), 64)
+				if err != nil {
+					log.Fatalf("Błąd parsowania liczby [%d][%d]: %v", r, c, err)
+				}
+				block[r-rowStart][c-colStart] = val
+			}
+		}
 	}
 
 	return block
 }
 
-func getNeighbors(nodeRowIndex, nodeColIndex, totalNodesRows, totalNodesCols int) map[string]string {
-	neighbors := make(map[string]string)
+func getNeighbors(nodeRowIndex, nodeColIndex, totalNodesRows, totalNodesCols int) map[string]int32 {
+	neighbors := make(map[string]int32)
 
 	directions := []struct {
 		dRow, dCol int
@@ -896,8 +875,7 @@ func getNeighbors(nodeRowIndex, nodeColIndex, totalNodesRows, totalNodesCols int
 		}
 
 		neighborIndex := nRow*totalNodesCols + nCol
-		neighborName := fmt.Sprintf("Node %d", neighborIndex+1)
-		neighbors[dir.direction] = neighborName
+		neighbors[dir.direction] = int32(neighborIndex)
 	}
 
 	return neighbors

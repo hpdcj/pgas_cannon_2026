@@ -185,6 +185,10 @@ public class Main implements StartPoint {
                 System.err.printf("Print output takes %.6f%n",
                         Duration.between(printStartTime, Instant.now()).toNanos() / 1e9);
             }
+        } else {
+            if (PCJ.myId() == 0) {
+                System.err.println("Writing output skipped");
+            }
         }
         if (PCJ.myId() == 0) {
             System.err.printf("Total execution time: %.6f%n",
@@ -215,7 +219,7 @@ public class Main implements StartPoint {
                 .addProperty("A", args[1])
                 .addProperty("B", args[2])
                 .addProperty("C", args[3])
-		.addProperty("print", System.getProperty("print", "false"))
-                .deploy();
+		.addProperty("print", System.getProperty("print", ""))
+                .start();
     }
 }
